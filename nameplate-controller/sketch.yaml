@@ -1,0 +1,9 @@
+profiles:
+  pro-micro-c3:
+    notes: SparkFun Pro Micro ESP32-C3 driving the audio and BrightSign triggers
+    fqbn: esp32:esp32:sparkfun_pro_micro_esp32c3
+    platforms:
+      - platform: esp32:esp32 (3.3.10)
+
+default_profile: pro-micro-c3
+default_fqbn: esp32:esp32:sparkfun_pro_micro_esp32c3
