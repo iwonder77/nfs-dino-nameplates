@@ -52,6 +52,12 @@ static_assert(VIDEO_TRIGGER_PIN != 2 && VIDEO_TRIGGER_PIN != 8 &&
 constexpr uint8_t TRIGGER_IDLE = HIGH;
 constexpr uint8_t TRIGGER_ACTIVE = LOW;
 
+// ----- WATCHDOG -----
+// A reboot is a poor recovery, but it beats a dark exhibit. The loop is
+// non-blocking, so reaching the feed in loop() every pass is the proof that
+// the firmware is still turning over.
+constexpr uint32_t WATCHDOG_TIMEOUT_MS = 5000;
+
 // ----- SERIAL (debug builds only) -----
 constexpr uint32_t SERIAL_BAUD = 115200;
 constexpr uint32_t SERIAL_SETTLE_MS = 1000;

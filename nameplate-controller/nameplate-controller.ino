@@ -16,10 +16,21 @@
  *     hazard cannot exist.
  */
 
-#include "esp_system.h"
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 #include "src/Config.h"
 #include "src/Debug.h"
+
+// Why the chip last started. BROWNOUT means the supply dipped, which points at
+// wiring or power rather than at this sketch.
+esp_reset_reason_t last_reset_reason = ESP_RST_UNKNOWN;
+
+// Task Watchdog Timer Configuration Struct
+esp_task_wdt_config_t twdt_config = {.timeout_ms = config::WATCHDOG_TIMEOUT_MS,
+                                     .idle_core_mask =
+                                         (1 << 0), // ESP32-C3 has only one core
+                                     .trigger_panic = true};
 
 enum class State : uint8_t {
   WAITING_FOR_PRESS,
@@ -29,19 +40,15 @@ enum class State : uint8_t {
 };
 State state = State::WAITING_FOR_PRESS;
 
-uint32_t state_start_time = 0;
+uint32_t state_start_ms = 0;
 
-int buttonReading = HIGH;
-int buttonSteady = HIGH;
-unsigned long buttonChangeTime = 0;
+uint8_t button_reading = HIGH;
+uint8_t button_steady = HIGH;
+uint32_t button_change_ms = 0;
 
-unsigned long timesTriggered = 0;
-unsigned long pressesIgnored = 0;
-unsigned long lastHeartbeatTime = 0;
-
-// Why the chip last started. BROWNOUT means the supply dipped, which points at
-// wiring or power rather than at this sketch.
-int last_reset_reason = 0;
+uint32_t times_triggered = 0;
+uint32_t presses_ignored = 0;
+uint32_t last_heartbeat_ms = 0;
 
 const char *stateName(State which_state) {
   switch (which_state) {
@@ -57,7 +64,7 @@ const char *stateName(State which_state) {
   return "UNKNOWN";
 }
 
-const char *resetReasonName(int reason) {
+const char *resetReasonName(esp_reset_reason_t reason) {
   if (reason == ESP_RST_POWERON)
     return "power on";
   if (reason == ESP_RST_EXT)
@@ -88,28 +95,28 @@ void changeState(State new_state) {
 
   DEBUG_PRINTF("[%lu] %s -> %s  after %lu ms\n", (unsigned long)now,
                stateName(state), stateName(new_state),
-               (unsigned long)(now - state_start_time));
+               (unsigned long)(now - state_start_ms));
 
   state = new_state;
-  state_start_time = now;
+  state_start_ms = now;
 }
 
 bool buttonWasJustPressed() {
-  int nowReading = digitalRead(config::BUTTON_PIN);
+  uint8_t now_reading = digitalRead(config::BUTTON_PIN);
 
-  if (nowReading != buttonReading) {
-    buttonReading = nowReading;
-    buttonChangeTime = millis();
+  if (now_reading != button_reading) {
+    button_reading = now_reading;
+    button_change_ms = millis();
     return false;
   }
 
-  if (buttonReading == buttonSteady)
+  if (button_reading == button_steady)
     return false;
-  if (millis() - buttonChangeTime < config::DEBOUNCE_TIME_MS)
+  if (millis() - button_change_ms < config::DEBOUNCE_TIME_MS)
     return false;
 
-  buttonSteady = buttonReading;
-  return (buttonSteady == LOW);
+  button_steady = button_reading;
+  return (button_steady == LOW);
 }
 
 // One place drives both, so the audio and the video stay in step.
@@ -120,23 +127,24 @@ void setTriggerOutputs(uint8_t level) {
 
 void startPlayback() {
   setTriggerOutputs(config::TRIGGER_ACTIVE);
-  timesTriggered = timesTriggered + 1;
+  if (times_triggered < UINT32_MAX)
+    ++times_triggered;
 
   DEBUG_PRINTF("[%lu] triggering audio and video, number %lu\n",
-               (unsigned long)millis(), (unsigned long)timesTriggered);
+               (unsigned long)millis(), (unsigned long)times_triggered);
 
   changeState(State::SENDING_PULSE);
 }
 
 void updateStateMachine() {
-  unsigned long timeInState = millis() - state_start_time;
+  uint32_t time_in_state_ms = millis() - state_start_ms;
 
   if (state == State::WAITING_FOR_PRESS) {
     // loop() watches the button.
   }
 
   else if (state == State::SENDING_PULSE) {
-    if (timeInState >= config::PULSE_TIME_MS) {
+    if (time_in_state_ms >= config::PULSE_TIME_MS) {
       setTriggerOutputs(config::TRIGGER_IDLE);
       changeState(State::PLAYING);
     }
@@ -146,13 +154,13 @@ void updateStateMachine() {
   // BUTTON_LOCKOUT_MS plus the 100 ms pulse (config::TOTAL_LOCKOUT_MS).
   // Erring long is the safe direction.
   else if (state == State::PLAYING) {
-    if (timeInState >= config::BUTTON_LOCKOUT_MS) {
+    if (time_in_state_ms >= config::BUTTON_LOCKOUT_MS) {
       changeState(State::COOLING_DOWN);
     }
   }
 
   else if (state == State::COOLING_DOWN) {
-    if (timeInState >= config::COOLDOWN_TIME_MS) {
+    if (time_in_state_ms >= config::COOLDOWN_TIME_MS) {
       changeState(State::WAITING_FOR_PRESS);
     }
   }
@@ -163,9 +171,9 @@ void updateStateMachine() {
 // running the timer for nothing.
 void printHeartbeat() {
 #if DEBUG_LEVEL >= 1
-  if (millis() - lastHeartbeatTime < config::HEARTBEAT_TIME_MS)
+  if (millis() - last_heartbeat_ms < config::HEARTBEAT_TIME_MS)
     return;
-  lastHeartbeatTime = millis();
+  last_heartbeat_ms = millis();
 
   // The last reset reason is repeated here on purpose. A reset drops the USB
   // port, so the startup line is usually gone before the monitor can be
@@ -173,15 +181,21 @@ void printHeartbeat() {
   DEBUG_PRINTF("[%lu] alive.  state=%s  button pin=%d  times triggered=%lu  "
                "presses ignored=%lu  last reset=%s\n",
                (unsigned long)millis(), stateName(state),
-               digitalRead(config::BUTTON_PIN), (unsigned long)timesTriggered,
-               (unsigned long)pressesIgnored,
+               digitalRead(config::BUTTON_PIN), (unsigned long)times_triggered,
+               (unsigned long)presses_ignored,
                resetReasonName(last_reset_reason));
 #endif
 }
 
 void setup() {
   last_reset_reason = esp_reset_reason();
-
+  // initialize the Task Watchdog
+  // (TWDT is a hardware-backed timer tied to a specific FreeRTOS task)
+  esp_task_wdt_init(&twdt_config);
+  // add/register task for watchdog to monitor
+  // in Arduino ESP32 environment, our `loop()` runs inside the FreeRTOS task
+  // named `loopTask` register it here with the following
+  esp_task_wdt_add(NULL);
 #if DEBUG_LEVEL >= 1
   Serial.begin(config::SERIAL_BAUD);
   delay(config::SERIAL_SETTLE_MS);
@@ -202,10 +216,10 @@ void setup() {
 
   // Seed from the real level, or a button held down at power-up counts as a
   // fresh press.
-  buttonReading = digitalRead(config::BUTTON_PIN);
-  buttonSteady = buttonReading;
+  button_reading = digitalRead(config::BUTTON_PIN);
+  button_steady = button_reading;
 
-  state_start_time = millis();
+  state_start_ms = millis();
 
   DEBUG_PRINTLN();
   DEBUG_PRINTLN("=== Need for Speed Nameplate ===");
@@ -216,6 +230,8 @@ void setup() {
 }
 
 void loop() {
+  esp_task_wdt_reset();
+
   updateStateMachine();
   printHeartbeat();
 
@@ -225,7 +241,8 @@ void loop() {
     if (state == State::WAITING_FOR_PRESS) {
       startPlayback();
     } else {
-      pressesIgnored = pressesIgnored + 1;
+      if (presses_ignored < UINT32_MAX)
+        ++presses_ignored;
 
       DEBUG_PRINTF("[%lu] press ignored, busy with %s\n",
                    (unsigned long)millis(), stateName(state));
